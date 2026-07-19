@@ -1,8 +1,8 @@
 """
-Pure-Python API for parsing PyArrow Feather (IPC) files using FlatBuffers.
+Pure-Python API for parsing Arrow Feather (IPC) files.
 
-This module provides a clean, Pythonic interface for reading Arrow IPC files
-without requiring PyArrow at runtime (only the flatbuffers package is needed).
+Zero-dependency beyond numpy: metadata navigation is explicit offset
+math in fb.py, replacing both the external package and codegen tree.
 
 Features:
 - Lazy data loading with numpy arrays
@@ -21,12 +21,8 @@ from typing import Any, Iterator
 
 import numpy as np
 
-from wsds.pupyarrow.file_reader import FileReader, LocalFileReader
-
-# Import generated flatbuffer classes
-from wsds.pupyarrow.flatbuf import Footer as FBFooter
-from wsds.pupyarrow.flatbuf import Message as FBMessage
-from wsds.pupyarrow.flatbuf import RecordBatch as FBRecordBatch
+from .file_reader import FileReader, LocalFileReader
+from . import fb
 
 # Arrow magic bytes
 ARROW_MAGIC = b"ARROW1"
@@ -116,145 +112,58 @@ class Field:
     custom_metadata: dict[str, str]
 
     @classmethod
-    def from_flatbuf(cls, fb_field) -> Field:
-        """Create a Field from a flatbuffer Field object."""
-        name = fb_field.Name()
-        if name is not None:
-            name = name.decode("utf-8")
-
-        type_id = ArrowType(fb_field.TypeType())
-        type_metadata = cls._parse_type_metadata(fb_field, type_id)
-
-        children = []
-        for i in range(fb_field.ChildrenLength()):
-            children.append(cls.from_flatbuf(fb_field.Children(i)))
-
-        custom_metadata = {}
-        for i in range(fb_field.CustomMetadataLength()):
-            kv = fb_field.CustomMetadata(i)
-            key = kv.Key().decode("utf-8") if kv.Key() else ""
-            value = kv.Value().decode("utf-8") if kv.Value() else ""
-            custom_metadata[key] = value
-
-        return cls(
-            name=name,
-            nullable=fb_field.Nullable(),
-            type_id=type_id,
-            type_metadata=type_metadata,
-            children=children,
-            custom_metadata=custom_metadata,
-        )
-
-    @staticmethod
-    def _parse_type_metadata(fb_field, type_id: ArrowType) -> dict[str, Any]:
-        """Parse type-specific metadata from the flatbuffer type union."""
-        metadata: dict[str, Any] = {}
-        fb_type = fb_field.Type()
-        if fb_type is None:
-            return metadata
-
-        if type_id == ArrowType.Int:
-            from wsds.pupyarrow.flatbuf.Int import Int
-
-            int_type = Int()
-            int_type.Init(fb_type.Bytes, fb_type.Pos)
-            metadata["bit_width"] = int_type.BitWidth()
-            metadata["is_signed"] = int_type.IsSigned()
-
-        elif type_id == ArrowType.FloatingPoint:
-            from wsds.pupyarrow.flatbuf.FloatingPoint import FloatingPoint
-
-            fp_type = FloatingPoint()
-            fp_type.Init(fb_type.Bytes, fb_type.Pos)
-            precision_map = {0: "half", 1: "single", 2: "double"}
-            metadata["precision"] = precision_map.get(fp_type.Precision(), "unknown")
-
-        elif type_id == ArrowType.FixedSizeBinary:
-            from wsds.pupyarrow.flatbuf.FixedSizeBinary import FixedSizeBinary
-
-            fsb_type = FixedSizeBinary()
-            fsb_type.Init(fb_type.Bytes, fb_type.Pos)
-            metadata["byte_width"] = fsb_type.ByteWidth()
-
-        elif type_id == ArrowType.FixedSizeList:
-            from wsds.pupyarrow.flatbuf.FixedSizeList import FixedSizeList
-
-            fsl_type = FixedSizeList()
-            fsl_type.Init(fb_type.Bytes, fb_type.Pos)
-            metadata["list_size"] = fsl_type.ListSize()
-
-        elif type_id == ArrowType.Timestamp:
-            from wsds.pupyarrow.flatbuf.Timestamp import Timestamp
-
-            ts_type = Timestamp()
-            ts_type.Init(fb_type.Bytes, fb_type.Pos)
-            unit_map = {0: "s", 1: "ms", 2: "us", 3: "ns"}
-            metadata["unit"] = unit_map.get(ts_type.Unit(), "unknown")
-            tz = ts_type.Timezone()
-            metadata["timezone"] = tz.decode("utf-8") if tz else None
-
-        elif type_id == ArrowType.Date:
-            from org.apache.arrow.flatbuf.Date import Date
-
-            date_type = Date()
-            date_type.Init(fb_type.Bytes, fb_type.Pos)
-            unit_map = {0: "day", 1: "ms"}
-            metadata["unit"] = unit_map.get(date_type.Unit(), "unknown")
-
-        elif type_id == ArrowType.Time:
-            from wsds.pupyarrow.flatbuf.Time import Time
-
-            time_type = Time()
-            time_type.Init(fb_type.Bytes, fb_type.Pos)
-            unit_map = {0: "s", 1: "ms", 2: "us", 3: "ns"}
-            metadata["unit"] = unit_map.get(time_type.Unit(), "unknown")
-            metadata["bit_width"] = time_type.BitWidth()
-
-        elif type_id == ArrowType.Decimal:
-            from wsds.pupyarrow.flatbuf.Decimal import Decimal
-
-            dec_type = Decimal()
-            dec_type.Init(fb_type.Bytes, fb_type.Pos)
-            metadata["precision"] = dec_type.Precision()
-            metadata["scale"] = dec_type.Scale()
-            metadata["bit_width"] = dec_type.BitWidth()
-
-        elif type_id == ArrowType.Duration:
-            from wsds.pupyarrow.flatbuf.Duration import Duration
-
-            dur_type = Duration()
-            dur_type.Init(fb_type.Bytes, fb_type.Pos)
-            unit_map = {0: "s", 1: "ms", 2: "us", 3: "ns"}
-            metadata["unit"] = unit_map.get(dur_type.Unit(), "unknown")
-
-        elif type_id == ArrowType.Interval:
-            from wsds.pupyarrow.flatbuf.Interval import Interval
-
-            int_type = Interval()
-            int_type.Init(fb_type.Bytes, fb_type.Pos)
-            unit_map = {0: "year_month", 1: "day_time", 2: "month_day_nano"}
-            metadata["unit"] = unit_map.get(int_type.Unit(), "unknown")
-
-        elif type_id == ArrowType.Map:
-            from wsds.pupyarrow.flatbuf.Map import Map
-
-            map_type = Map()
-            map_type.Init(fb_type.Bytes, fb_type.Pos)
-            metadata["keys_sorted"] = map_type.KeysSorted()
-
-        elif type_id == ArrowType.Union:
-            from wsds.pupyarrow.flatbuf.Union import Union
-
-            union_type = Union()
-            union_type.Init(fb_type.Bytes, fb_type.Pos)
-            mode_map = {0: "sparse", 1: "dense"}
-            metadata["mode"] = mode_map.get(union_type.Mode(), "unknown")
-            type_ids = []
-            for i in range(union_type.TypeIdsLength()):
-                type_ids.append(union_type.TypeIds(i))
-            metadata["type_ids"] = type_ids
-
-        return metadata
+    def from_tbl(cls, t: "fb.Tbl") -> Field:
+        """Create a Field from an Arrow metadata Field table position."""
+        type_id = ArrowType(t.u8(fb.FIELD.TYPE_TYPE))
+        tt = t.table(fb.FIELD.TYPE)
+        m: dict[str, Any] = {}
+        if tt is not None:
+            if type_id == ArrowType.Int:
+                m = {"bit_width": tt.i32(fb.INT.BIT_WIDTH),
+                     "is_signed": tt.boolean(fb.INT.IS_SIGNED)}
+            elif type_id == ArrowType.FloatingPoint:
+                m = {"precision": {0: "half", 1: "single", 2: "double"}.get(
+                        tt.i16(fb.FLOAT.PRECISION), "unknown")}
+            elif type_id == ArrowType.FixedSizeBinary:
+                m = {"byte_width": tt.i32(fb.FSB.BYTE_WIDTH)}
+            elif type_id == ArrowType.FixedSizeList:
+                m = {"list_size": tt.i32(fb.FSL.LIST_SIZE)}
+            elif type_id == ArrowType.Timestamp:
+                m = {"unit": {0: "s", 1: "ms", 2: "us", 3: "ns"}.get(
+                        tt.i16(fb.TS.UNIT), "unknown"),
+                     "timezone": tt.string(fb.TS.TIMEZONE)}
+            elif type_id == ArrowType.Date:   # upstream import was broken here
+                m = {"unit": {0: "day", 1: "ms"}.get(tt.i16(fb.DATE.UNIT),
+                                                     "unknown")}
+            elif type_id == ArrowType.Time:
+                m = {"unit": {0: "s", 1: "ms", 2: "us", 3: "ns"}.get(
+                        tt.i16(fb.TIME.UNIT), "unknown"),
+                     "bit_width": tt.i32(fb.TIME.BIT_WIDTH, 32)}
+            elif type_id == ArrowType.Decimal:
+                m = {"precision": tt.i32(fb.DECIMAL.PRECISION),
+                     "scale": tt.i32(fb.DECIMAL.SCALE),
+                     "bit_width": tt.i32(fb.DECIMAL.BIT_WIDTH, 128)}
+            elif type_id == ArrowType.Duration:
+                m = {"unit": {0: "s", 1: "ms", 2: "us", 3: "ns"}.get(
+                        tt.i16(fb.DURATION.UNIT), "unknown")}
+            elif type_id == ArrowType.Interval:
+                m = {"unit": {0: "year_month", 1: "day_time",
+                              2: "month_day_nano"}.get(
+                        tt.i16(fb.INTERVAL.UNIT), "unknown")}
+            elif type_id == ArrowType.Map:
+                m = {"keys_sorted": tt.boolean(fb.MAP.KEYS_SORTED)}
+            elif type_id == ArrowType.Union:
+                m = {"mode": {0: "sparse", 1: "dense"}.get(
+                        tt.i16(fb.UNION.MODE), "unknown"),
+                     "type_ids": tt.vector_i32(fb.UNION.TYPE_IDS)}
+        children = [cls.from_tbl(c)
+                    for c in t.vector_tables(fb.FIELD.CHILDREN)]
+        meta = {kv.string(fb.KV.KEY) or "": kv.string(fb.KV.VALUE) or ""
+                for kv in t.vector_tables(fb.FIELD.METADATA)}
+        return cls(name=t.string(fb.FIELD.NAME),
+                   nullable=t.boolean(fb.FIELD.NULLABLE),
+                   type_id=type_id, type_metadata=m,
+                   children=children, custom_metadata=meta)
 
     def __repr__(self) -> str:
         type_str = self.type_id.name
@@ -273,26 +182,12 @@ class Schema:
     endianness: str  # "little" or "big"
 
     @classmethod
-    def from_flatbuf(cls, fb_schema) -> Schema:
-        """Create a Schema from a flatbuffer Schema object."""
-        fields = []
-        for i in range(fb_schema.FieldsLength()):
-            fields.append(Field.from_flatbuf(fb_schema.Fields(i)))
-
-        custom_metadata = {}
-        for i in range(fb_schema.CustomMetadataLength()):
-            kv = fb_schema.CustomMetadata(i)
-            key = kv.Key().decode("utf-8") if kv.Key() else ""
-            value = kv.Value().decode("utf-8") if kv.Value() else ""
-            custom_metadata[key] = value
-
-        endianness = "little" if fb_schema.Endianness() == 0 else "big"
-
-        return cls(
-            fields=fields,
-            custom_metadata=custom_metadata,
-            endianness=endianness,
-        )
+    def from_tbl(cls, t: "fb.Tbl") -> Schema:
+        fields = [Field.from_tbl(f) for f in t.vector_tables(fb.SCHEMA.FIELDS)]
+        meta = {kv.string(fb.KV.KEY) or "": kv.string(fb.KV.VALUE) or ""
+                for kv in t.vector_tables(fb.SCHEMA.METADATA)}
+        endian = "little" if t.i16(fb.SCHEMA.ENDIANNESS) == 0 else "big"
+        return cls(fields=fields, custom_metadata=meta, endianness=endian)
 
     @property
     def names(self) -> list[str | None]:
@@ -1144,43 +1039,27 @@ class RecordBatch:
 def _parse_record_batch_message(message_bytes: bytes) -> RecordBatchInfo:
     """Parse a record batch message into RecordBatchInfo (no IO)."""
     continuation = struct.unpack("<i", message_bytes[:4])[0]
-    metadata_offset = 8 if continuation == -1 else 0
-
-    message = FBMessage.Message.GetRootAsMessage(message_bytes, metadata_offset)
-
-    if message.HeaderType() != MessageType.RecordBatch:
-        raise ValueError(f"Expected RecordBatch, got {MessageType(message.HeaderType()).name}")
-
-    rb = FBRecordBatch.RecordBatch()
-    rb.Init(message.Header().Bytes, message.Header().Pos)
-
-    nodes = []
-    for i in range(rb.NodesLength()):
-        node = rb.Nodes(i)
-        nodes.append(FieldNode(length=node.Length(), null_count=node.NullCount()))
-
-    buffers = []
-    for i in range(rb.BuffersLength()):
-        buf = rb.Buffers(i)
-        buffers.append(Buffer(offset=buf.Offset(), length=buf.Length()))
-
+    off = 8 if continuation == -1 else 0
+    msg = fb.Tbl.root(message_bytes, off)
+    if msg.u8(fb.MSG.HEADER_TYPE) != MessageType.RecordBatch:
+        raise ValueError(
+            f"Expected RecordBatch, got "
+            f"{MessageType(msg.u8(fb.MSG.HEADER_TYPE)).name}")
+    rb = msg.union(fb.MSG.HEADER)
+    ns, nn = rb.vector(fb.BATCH.NODES)
+    nodes = [FieldNode(*struct.unpack_from("<qq", message_bytes, ns + 16 * i))
+             for i in range(nn)]
+    bs, nb = rb.vector(fb.BATCH.BUFFERS)
+    buffers = [Buffer(*struct.unpack_from("<qq", message_bytes, bs + 16 * i))
+               for i in range(nb)]
     compression = None
-    if rb.Compression() is not None:
-        comp = rb.Compression()
-        codec_map = {0: "lz4_frame", 1: "zstd"}
-        compression = codec_map.get(comp.Codec(), "unknown")
-
-    variadic_counts = []
-    for i in range(rb.VariadicBufferCountsLength()):
-        variadic_counts.append(rb.VariadicBufferCounts(i))
-
-    return RecordBatchInfo(
-        length=rb.Length(),
-        nodes=nodes,
-        buffers=buffers,
-        compression=compression,
-        variadic_buffer_counts=variadic_counts,
-    )
+    comp = rb.table(fb.BATCH.COMPRESSION)
+    if comp is not None:
+        compression = {0: "lz4_frame", 1: "zstd"}.get(
+            comp.u8(fb.BODYCOMP.CODEC), "unknown")
+    return RecordBatchInfo(length=rb.i64(fb.BATCH.LENGTH), nodes=nodes,
+                           buffers=buffers, compression=compression,
+                           variadic_buffer_counts=[])
 
 
 class FeatherFile:
@@ -1217,8 +1096,8 @@ class FeatherFile:
                 f"Unsupported type for path_or_file: {type(path_or_file)} (expected str, Path, or FileReader)"
             )
 
-        self._footer = self._read_footer()
-        self._schema = Schema.from_flatbuf(self._footer.Schema())
+        self._footer, self._footer_bytes = self._read_footer()
+        self._schema = Schema.from_tbl(self._footer.table(fb.FOOTER.SCHEMA))
         self._record_batch_blocks = self._read_record_batch_blocks()
 
         # Eagerly parse record batch metadata
@@ -1235,21 +1114,20 @@ class FeatherFile:
         footer_size = struct.unpack("<I", self._reader.read_end(-10, 4))[0]
         footer_bytes = self._reader.read_end(-(10 + footer_size), footer_size)
 
-        return FBFooter.Footer.GetRootAsFooter(footer_bytes, 0)
+        return fb.Tbl.root(footer_bytes), footer_bytes
 
     def _read_record_batch_blocks(self) -> list[BlockInfo]:
         """Extract record batch block information from the footer."""
-        blocks = []
-        for i in range(self._footer.RecordBatchesLength()):
-            block = self._footer.RecordBatches(i)
-            blocks.append(
-                BlockInfo(
-                    offset=block.Offset(),
-                    metadata_length=block.MetaDataLength(),
-                    body_length=block.BodyLength(),
-                )
-            )
-        return blocks
+        start, n = self._footer.vector(fb.FOOTER.BATCHES)
+        out = []
+        for i in range(n):
+            off, mlen = struct.unpack_from("<qi", self._footer_bytes,
+                                           start + 24 * i)
+            (blen,) = struct.unpack_from("<q", self._footer_bytes,
+                                         start + 24 * i + 16)
+            out.append(BlockInfo(offset=off, metadata_length=mlen,
+                                 body_length=blen))
+        return out
 
     def _parse_record_batch_info(self, index: int) -> RecordBatchInfo:
         """Parse record batch metadata (nodes, buffers, etc.)."""
@@ -1410,3 +1288,20 @@ class FeatherFile:
         return (
             f"FeatherFile(version={self.version.name}, columns={len(self._schema)}, batches={self.num_record_batches})"
         )
+
+
+class BytesReader:
+    """FileReader over in-memory bytes (embedded nock indexes)."""
+
+    def __init__(self, data: bytes):
+        self._d = data
+
+    def read(self, offset: int, length: int) -> bytes:
+        return self._d[offset:offset + length]
+
+    def read_end(self, offset_from_end: int, length: int) -> bytes:
+        s = len(self._d) + offset_from_end
+        return self._d[s:s + length]
+
+    def __len__(self):
+        return len(self._d)
