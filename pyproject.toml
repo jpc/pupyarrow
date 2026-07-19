@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pupyarrow"
+version = "0.2.0"
+description = "Pure-Python Arrow IPC reader/writer. numpy-only: no pyarrow, no flatbuffers."
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+dev = ["pyarrow"]
+
+[tool.setuptools.packages.find]
+include = ["pupyarrow*"]

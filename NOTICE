@@ -1,0 +1,7 @@
+pupyarrow
+Copyright (c) 2023-2026 Hume AI and contributors
+
+pupyarrow/fb.py contains a builder algorithm ported from
+google/flatbuffers (https://github.com/google/flatbuffers), licensed
+under the Apache License, Version 2.0:
+http://www.apache.org/licenses/LICENSE-2.0
