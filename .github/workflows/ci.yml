@@ -5,10 +5,11 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python: ["3.11", "3.13"]
+        python: ["3.10", "3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "${{ matrix.python }}"}
-      - run: pip install numpy pyarrow   # pyarrow is the conformance oracle
+      - run: pip install numpy pyarrow zstd   # pyarrow is the conformance oracle
       - run: python tests/test_roundtrip.py
+      - run: python tests/test_io.py

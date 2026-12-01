@@ -4,15 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pupyarrow"
-version = "0.2.0"
-description = "Pure-Python Arrow IPC reader/writer. numpy-only: no pyarrow, no flatbuffers."
+version = "0.3.0"
+description = "Pure-Python Arrow IPC reader/writer with lazy range reads over local files, S3 and a block cache. numpy-only core: no pyarrow, no flatbuffers."
 readme = "README.md"
 license = {file = "LICENSE"}
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = ["numpy>=1.26"]
 
 [project.optional-dependencies]
-dev = ["pyarrow"]
+# S3FileReader / CachedS3FileReader take an aiobotocore client
+s3 = ["aiobotocore"]
+# reading compressed record batches
+compression = ["zstd", "lz4"]
+# access logs of the block cache are Arrow streams; pyarrow is also the test oracle
+dev = ["pyarrow", "zstd"]
 
 [tool.setuptools.packages.find]
 include = ["pupyarrow*"]

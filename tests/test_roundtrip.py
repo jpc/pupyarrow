@@ -47,4 +47,40 @@ assert pa_ipc.open_file(pa.BufferReader(fb_.getvalue())) \
 ff = FeatherFile(BytesReader(fb_.getvalue()))
 assert ff.num_record_batches == 2
 print("ok: writer round-trips through pyarrow, StreamReader, FeatherFile")
+
+# 3) compressed batches, nulls, several batches, schema metadata, lazy binary cells
+for comp in (None, "zstd"):
+    sch = pa.schema([("__key__", pa.string()), ("n", pa.int32()), ("blob", pa.binary())],
+                    metadata={"batch_size": "3"})
+    keys = [f"k{i}" for i in range(8)]
+    ns = [None if i == 4 else i for i in range(8)]
+    blobs = [bytes([i]) * (1000 * i) for i in range(8)]
+    p = tempfile.mktemp(suffix=".arrow")
+    with pa_ipc.new_file(p, sch, options=pa_ipc.IpcWriteOptions(compression=comp)) as w:
+        for i in range(0, 8, 3):
+            w.write_batch(pa.record_batch([keys[i:i + 3], ns[i:i + 3], blobs[i:i + 3]], schema=sch))
+    with FeatherFile(p) as ff:
+        assert ff.schema.custom_metadata["batch_size"] == "3"
+        assert ff.num_record_batches == 3
+        got_keys, got_blobs, got_n = [], [], []
+        for b in range(ff.num_record_batches):
+            rb = ff.record_batch(b)
+            got_keys += rb.column("__key__").to_list()
+            col = rb.column("blob")
+            for j in range(rb.num_rows):
+                cell = col[j]
+                assert len(cell) == len(blobs[len(got_blobs)])
+                got_blobs.append(bytes(cell.read()))
+            n = rb.column("n")
+            mask = n.validity_mask()
+            vals = n.to_numpy()
+            got_n += [int(v) if mask is None or mask[j] else None for j, v in enumerate(vals)]
+        assert got_keys == keys and got_blobs == blobs and got_n == ns, comp
+        if comp is None:   # an uncompressed cell is a byte range of the file: read part of it
+            cell = ff.record_batch(2).column("blob")[1]
+            assert cell.read_range(10, 20) == blobs[7][10:20]
+            cell.prefetch([(0, 100), (5000, 5100)])
+            cell.seek(5000)
+            assert cell.read(4096) == blobs[7][5000:5100] and cell.cache_misses == 0
+print("ok: zstd and uncompressed batches, nulls, metadata, lazy binary cells")
 print("all conformance tests passed")
