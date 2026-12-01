@@ -249,15 +249,25 @@ class FileReader:
 
 
 class LocalFileReader(FileReader):
-    """FileReader backed by a local file via os.pread."""
+    """FileReader backed by a local file via os.pread.
 
-    def __init__(self, path: str | Path):
+    `random_access=True` tells the kernel not to read ahead (POSIX_FADV_RANDOM): for scattered
+    reads of a large file on a network filesystem, where readahead fetches megabytes nobody
+    asked for."""
+
+    def __init__(self, path: str | Path, random_access: bool = False):
         super().__init__()
         self.path = str(path)
+        self.random_access = bool(random_access)
         self._fd = os.open(self.path, os.O_RDONLY)
+        if self.random_access:
+            try:
+                os.posix_fadvise(self._fd, 0, 0, os.POSIX_FADV_RANDOM)
+            except (AttributeError, OSError):
+                pass
 
     def clone(self) -> "LocalFileReader":
-        return LocalFileReader(self.path)
+        return LocalFileReader(self.path, random_access=self.random_access)
 
     def _raw_read(self, offset: int, length: int) -> bytes:
         return os.pread(self._fd, length, offset)

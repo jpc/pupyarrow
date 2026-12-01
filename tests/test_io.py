@@ -281,5 +281,100 @@ class S3RetryTest(unittest.TestCase):
         self.assertEqual(other._raw_read(0, 10), b"x" * 10)          # other objects are unaffected
 
 
+class PrefetchTest(unittest.TestCase):
+    """LazyBuffer.prefetch: planned ranges in memory, waiting or in the background."""
+
+    def setUp(self):
+        import numpy as np
+
+        self.blob = np.random.default_rng(1).integers(0, 256, 3_000_000, dtype=np.uint8).tobytes()
+        self.obj = _FakeObject(b"\x00" * 500 + self.blob)
+
+    def _buffer(self, reader=None):
+        from pupyarrow.reader import LazyBuffer
+
+        return LazyBuffer(reader or self.obj.reader(), 500, len(self.blob))
+
+    def test_reads_inside_prefetched_ranges_touch_no_backend(self):
+        buf = self._buffer()
+        self.assertEqual(buf.prefetch([(0, 1000), (2_000_000, 2_100_000)]), 101_000)
+        n = len(self.obj.reads)
+        self.assertEqual(n, 2)
+        buf.seek(2_000_500)
+        self.assertEqual(buf.read(1 << 20), self.blob[2_000_500:2_100_000])     # a short read
+        self.assertEqual(buf.read_range(10, 20), self.blob[10:20])
+        self.assertEqual((len(self.obj.reads), buf.cache_misses), (n, 0))
+        buf.seek(1_000_000)
+        self.assertEqual(buf.read(10), self.blob[1_000_000:1_000_010])          # outside the plan
+        self.assertEqual((len(self.obj.reads), buf.cache_misses), (n + 1, 1))
+        self.assertEqual(buf.prefetch([(0, 1000)]), 0)                          # already held
+
+    def test_background_prefetch_is_waited_for_not_fetched_twice(self):
+        import threading
+
+        from pupyarrow.file_reader import FileReader
+
+        gate, obj = threading.Event(), self.obj
+
+        class _Slow(FileReader):
+            def _raw_read(self, offset, length):
+                gate.wait(5)
+                obj.reads.append((offset, length))
+                return obj.data[offset : offset + length]
+
+        buf = self._buffer(_Slow())
+        self.assertEqual(buf.prefetch([(1_000_000, 1_200_000)], wait=False), 200_000)   # returns at once
+        self.assertEqual(self.obj.reads, [])
+        threading.Timer(0.05, gate.set).start()
+        buf.seek(1_000_100)
+        self.assertEqual(buf.read(1000), self.blob[1_000_100:1_001_100])
+        self.assertEqual((len(self.obj.reads), buf.cache_misses), (1, 0))
+
+    def test_background_prefetch_is_skipped_when_too_many_are_pending(self):
+        from unittest import mock
+
+        from pupyarrow import reader
+
+        buf = self._buffer()
+        with mock.patch.object(reader, "_prefetch_pending", reader.PREFETCH_MAX_PENDING):
+            self.assertEqual(buf.prefetch([(0, 1000)], wait=False), 0)
+        self.assertEqual(self.obj.reads, [])
+        self.assertEqual(buf.read_range(0, 10), self.blob[:10])                 # read on demand instead
+
+    def test_a_failed_background_prefetch_leaves_reads_working(self):
+        from pupyarrow.file_reader import FileReader
+
+        obj, calls = self.obj, []
+
+        class _FailsOnce(FileReader):
+            def _raw_read(self, offset, length):
+                calls.append(offset)
+                if len(calls) == 1:
+                    raise OSError("first request fails")
+                return obj.data[offset : offset + length]
+
+        buf = self._buffer(_FailsOnce())
+        buf.prefetch([(100, 200)], wait=False)
+        buf.seek(100)
+        self.assertEqual(buf.read(50), self.blob[100:150])
+
+    def test_detach_reads_the_same_bytes_through_another_reader(self):
+        from pupyarrow.file_reader import LocalFileReader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "f")
+            with open(path, "wb") as f:
+                f.write(self.obj.data)
+            r = LocalFileReader(path)
+            buf = self._buffer(r)
+            twin = buf.detach()
+            other = buf.detach(LocalFileReader(path, random_access=True))
+            r.close()
+            self.assertEqual(twin.read_range(5, 50), self.blob[5:50])
+            self.assertEqual(other.read_range(5, 50), self.blob[5:50])
+            self.assertIsNot(twin.reader, r)
+            self.assertTrue(other.reader.random_access)
+
+
 if __name__ == "__main__":
     unittest.main()

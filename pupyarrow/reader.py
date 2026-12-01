@@ -357,6 +357,21 @@ class BlockCache:
         return f"BlockCache({', '.join(parts)}, total={self.total_bytes})"
 
 
+PREFETCH_THREADS = 6        # background LazyBuffer.prefetch(wait=False) fetches running at once, per process
+PREFETCH_MAX_PENDING = 24   # ...and how many may run or queue before further ones are skipped
+_prefetch_pending = 0
+_prefetch_executor = None
+
+
+def _prefetch_pool():
+    global _prefetch_executor
+    if _prefetch_executor is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _prefetch_executor = ThreadPoolExecutor(max_workers=PREFETCH_THREADS, thread_name_prefix="pupyarrow-prefetch")
+    return _prefetch_executor
+
+
 class LazyBuffer:
     """
     A lazy buffer that reads data on demand and implements the file-like interface.
@@ -390,6 +405,7 @@ class LazyBuffer:
         self._pos = 0
         self._cache: BlockCache | None = None
         self.cache_misses = 0  # reads the in-memory cache could not serve (see prefetch)
+        self._pending: list = []  # background prefetches: (ranges, future)
 
     def enable_cache(self, readahead: int = 256 * 1024) -> "LazyBuffer":
         """Keep every range read from now on in memory, and fetch `readahead` bytes on a miss."""
@@ -398,10 +414,16 @@ class LazyBuffer:
         self.READAHEAD = readahead
         return self
 
-    def prefetch(self, ranges: list[tuple[int, int]], readahead: int = 1024 * 1024) -> int:
+    def prefetch(self, ranges: list[tuple[int, int]], readahead: int = 1024 * 1024, wait: bool = True) -> int:
         """Fetch byte ranges ``(start, end)``, relative to the buffer start, into memory in one
         round of concurrent requests (FileReader.read_many), so the reads that follow touch no
-        backend. Ranges already held are skipped. Returns the number of bytes fetched.
+        backend. Ranges already held are skipped. Returns the number of bytes requested.
+
+        With ``wait=False`` the fetch runs on a background thread and this returns at once: a
+        read that lands in a range still on its way waits for it instead of fetching it again.
+        At most PREFETCH_MAX_PENDING background fetches run or queue per process; beyond that the
+        call does nothing (returns 0) and the bytes are read on demand, so a backlog of fetches
+        for data nobody is waiting for can never build up in front of the reads that matter.
 
         After a prefetch, read(n) returns what is in memory at the current position even when
         that is fewer than n bytes (a short read, which stream consumers such as a media demuxer
@@ -415,18 +437,63 @@ class LazyBuffer:
             start, end = max(0, int(start)), min(self._length, int(end))
             if end > start and self._cache.get(start, end - start) is None:
                 todo.append((start, end))
-        fetched = 0
+        if not todo:
+            return 0
+        if wait:
+            self._fetch_into_cache(todo)
+        else:
+            global _prefetch_pending
+            if _prefetch_pending >= PREFETCH_MAX_PENDING:
+                return 0
+            _prefetch_pending += 1
+            self._pending.append((todo, _prefetch_pool().submit(self._fetch_in_background, todo)))
+        return sum(b - a for a, b in todo)
+
+    def _fetch_into_cache(self, todo) -> None:
         for (start, _), data in zip(todo, self._reader.read_many([(self._offset + a, b - a) for a, b in todo])):
             self._cache.put(start, data)
-            fetched += len(data)
-        return fetched
 
-    def detach(self) -> "LazyBuffer":
-        """The same bytes through an independent reader (FileReader.clone): usable after the
-        shard this buffer came from is closed, and from another thread."""
-        other = LazyBuffer(self._reader.clone(), self._offset, self._length, self._compression)
+    def _fetch_in_background(self, todo) -> None:
+        global _prefetch_pending
+        try:
+            self._fetch_into_cache(todo)
+        finally:
+            _prefetch_pending -= 1
+
+    def _await_pending(self, pos: int) -> None:
+        """Wait for a background prefetch that covers `pos`; forget the finished ones. A failed
+        prefetch is not an error here: the read that needed it fetches the bytes itself."""
+        if not self._pending:
+            return
+        keep = []
+        for todo, fut in self._pending:
+            if not fut.done() and any(a <= pos < b for a, b in todo):
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+            elif not fut.done():
+                keep.append((todo, fut))
+        self._pending = keep
+
+    def detach(self, reader: "FileReader | None" = None) -> "LazyBuffer":
+        """The same bytes through an independent reader: usable after the shard this buffer came
+        from is closed, and from another thread. The reader is a clone of this buffer's
+        (FileReader.clone) unless one is given."""
+        if reader is None:
+            reader = self._reader if self._data is not None else self._reader.clone()
+        other = LazyBuffer(reader, self._offset, self._length, self._compression)
         other._data = self._data
         return other
+
+    @property
+    def reader(self) -> FileReader:
+        """The FileReader this buffer reads through."""
+        return self._reader
+
+    @property
+    def compression(self) -> str | None:
+        return self._compression
 
     @property
     def offset(self) -> int:
@@ -457,6 +524,7 @@ class LazyBuffer:
         if size <= 0:
             return b""
         if self._cache is not None and self._data is None and self._compression is None:
+            self._await_pending(self._pos)
             # short reads: serve what is in memory at this position; on a miss fetch one
             # readahead window instead of everything the caller's buffer could hold
             data = self._cache.get_prefix(self._pos, size)
@@ -504,6 +572,7 @@ class LazyBuffer:
         # Uncompressed path — use block cache if enabled
         length = end - start
         if self._cache is not None:
+            self._await_pending(start)
             cached = self._cache.get(start, length)
             if cached is not None:
                 return cached
